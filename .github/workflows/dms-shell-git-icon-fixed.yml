@@ -1,4 +1,4 @@
-name: Build Dux Shell Clipbaord Fix - Zen 3
+name: Build Dux Shell Icon Fixed- Zen 3
 
 on:
   workflow_dispatch:
@@ -7,8 +7,8 @@ on:
         description: "Rebuild even if a release for the current upstream commit exists"
         type: boolean
         default: false
-  #schedule:
-    #- cron: "0 */6 * * *"
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions:
   contents: write
@@ -20,6 +20,7 @@ concurrency:
 env:
   UPSTREAM_REPO: https://github.com/duxlabs-dev/dux-shell.git
   GO_MIN_VERSION: "1.27.1"
+  DUX_ICONS_OVERRIDE: github.com/Ravi-Kishor/dux-icons@cb5deff8616e5c8f6b8c68375d5c7aa83a400fa3
 
 jobs:
   check:
@@ -80,7 +81,7 @@ jobs:
           pacman -Sy --noconfirm --noprogressbar archlinux-keyring
           pacman -Syu --noconfirm --noprogressbar
           pacman -S --needed --noconfirm --noprogressbar \
-            base-devel git go python
+            base-devel git go
 
           echo "Installed toolchain:"
           go version
@@ -111,7 +112,7 @@ jobs:
           restore-keys: |
             dms-go-zen3-
 
-      - name: Pre-clone upstream, patch clipboard popout, and generate PKGBUILD
+      - name: Pre-clone upstream and generate PKGBUILD for Dux Shell 2.x
         shell: bash
         run: |
           set -euo pipefail
@@ -119,83 +120,6 @@ jobs:
           git clone --filter=blob:none --no-checkout "$UPSTREAM_REPO" /home/builder/dms-build/src/dux-shell
           git -C /home/builder/dms-build/src/dux-shell checkout --detach "$UPSTREAM_COMMIT"
           git -C /home/builder/dms-build/src/dux-shell submodule update --init --recursive --depth 1
-
-          # Patch bar clipboard popout race before make sync-shell embeds quickshell/
-          python3 - /home/builder/dms-build/src/dux-shell <<'PYEOF'
-          import os, sys
-
-          repo = sys.argv[1]
-          path = os.path.join(repo, "quickshell", "Modals", "Clipboard", "ClipboardHistoryPopout.qml")
-          if not os.path.isfile(path):
-              sys.exit(f"ERROR: {path} not found")
-
-          with open(path, "r", encoding="utf-8") as f:
-              src = f.read()
-
-          old = (
-              "    onShouldBeVisibleChanged: {\n"
-              "        if (!shouldBeVisible) {\n"
-              "            releaseTextInputFocus();\n"
-              "            return;\n"
-              "        }\n"
-              "        if (clipboardAvailable) {\n"
-              "            if (Theme.isConnectedEffect) {\n"
-              "                Qt.callLater(() => {\n"
-              "                    if (root.shouldBeVisible) {\n"
-              "                        ClipboardService.refresh();\n"
-              "                    }\n"
-              "                });\n"
-              "            } else {\n"
-              "                ClipboardService.refresh();\n"
-              "            }\n"
-              "        }\n"
-              "        Qt.callLater(function () {\n"
-              "            if (contentLoader.item) {\n"
-              "                contentLoader.item.activeTab = activeTab;\n"
-              "                contentLoader.item.resetState();\n"
-              "            }\n"
-              "            if (contentLoader.item?.searchField) {\n"
-              "                contentLoader.item.searchField.text = \"\";\n"
-              "                contentLoader.item.searchField.forceActiveFocus();\n"
-              "            }\n"
-              "        });\n"
-              "    }"
-          )
-
-          new = (
-              "    onShouldBeVisibleChanged: {\n"
-              "        if (!shouldBeVisible) {\n"
-              "            releaseTextInputFocus();\n"
-              "            return;\n"
-              "        }\n"
-              "        Qt.callLater(function () {\n"
-              "            if (!root.shouldBeVisible) {\n"
-              "                return;\n"
-              "            }\n"
-              "            if (contentLoader.item) {\n"
-              "                contentLoader.item.activeTab = activeTab;\n"
-              "                contentLoader.item.resetState();\n"
-              "            }\n"
-              "            if (root.clipboardAvailable) {\n"
-              "                ClipboardService.refresh();\n"
-              "            }\n"
-              "            if (contentLoader.item?.searchField) {\n"
-              "                contentLoader.item.searchField.text = \"\";\n"
-              "                contentLoader.item.searchField.forceActiveFocus();\n"
-              "            }\n"
-              "        });\n"
-              "    }"
-          )
-
-          if old in src:
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(src.replace(old, new, 1))
-              print(f"Patched {path} successfully")
-          elif new in src:
-              print(f"Upstream already contains the fix in {path}; skipping patch")
-          else:
-              sys.exit(f"ERROR: Target block not found in {path} (upstream changed; review ClipboardHistoryPopout.qml)")
-          PYEOF
 
           cat > /home/builder/.makepkg.conf <<'EOF'
           PACKAGER="Ravi Kishor <github@ravi>"
@@ -257,6 +181,13 @@ jobs:
             export GOFLAGS='-trimpath'
             export GOMAXPROCS="$(nproc)"
 
+            # Use patched dux-icons (Mozilla context-fill/stroke normalization + JamesDSP alias)
+            if [[ -n "${DUX_ICONS_OVERRIDE:-}" ]]; then
+              msg2 "Applying dux-icons override: ${DUX_ICONS_OVERRIDE}"
+              go mod edit -replace "github.com/duxlabs-dev/dux-icons=${DUX_ICONS_OVERRIDE}"
+              go mod tidy
+            fi
+
             # Upstream core Makefile embeds the QML shell via this target.
             make sync-shell
             [[ -d internal/shellembed/dist ]] || {
@@ -294,6 +225,7 @@ jobs:
               echo "goamd64=${GOAMD64}"
               echo "cgo_enabled=${CGO_ENABLED}"
               echo "pgo_status=${pgo_status}"
+              echo "dux_icons_override=${DUX_ICONS_OVERRIDE:-none}"
               echo "build_tags=distro_binary withshell"
             } > "$info"
           }
@@ -391,6 +323,7 @@ jobs:
             export GOCACHE="/home/builder/.cache/go-build"
             export GOAMD64=v3
             export GOTOOLCHAIN=local
+            export DUX_ICONS_OVERRIDE="'"$DUX_ICONS_OVERRIDE"'"
             makepkg --nodeps --noextract --clean --noconfirm
           '
 
@@ -448,10 +381,15 @@ jobs:
           file "$DMS"
           ls -lh "$DMS"
           go version -m "$DMS" | grep -E \
-            'path|build|CGO_ENABLED|GOARCH|GOAMD64|GOOS|tags|trimpath|vcs.revision|vcs.time' || true
+            'path|build|CGO_ENABLED|GOARCH|GOAMD64|GOOS|tags|trimpath|vcs.revision|vcs.time|dux-icons' || true
 
           go version -m "$DMS" | grep -q 'GOAMD64=v3' || {
             echo "ERROR: Binary is not GOAMD64=v3."
+            exit 1
+          }
+
+          go version -m "$DMS" | grep -q 'Ravi-Kishor/dux-icons' || {
+            echo "ERROR: Binary did not link patched Ravi-Kishor/dux-icons."
             exit 1
           }
 
@@ -503,7 +441,7 @@ jobs:
             - Minimum Go toolchain: `1.27.1`
             - CGO: disabled, matching upstream's core build
             - PIE: enabled (`-pgo=auto`)
-            - UI: embedded from upstream `quickshell/` using `make sync-shell` (with `ClipboardHistoryPopout.qml` reset-before-refresh patch)
+            - UI: embedded from upstream `quickshell/` using `make sync-shell`
             - Runtime drop-in (`10-zen3-tuning.conf`): `GOGC=75`, `GOMEMLIMIT=128MiB`, `GOMAXPROCS=4`, `GLIBC_TUNABLES` (2 arenas / 64 KB trim & mmap), `QSG_RENDER_LOOP=threaded`, quiet Qt debug logging
             - Source repository: `https://github.com/duxlabs-dev/dux-shell`
             - Arch package name: `dux-shell`
