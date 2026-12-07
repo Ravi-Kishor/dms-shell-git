@@ -20,6 +20,7 @@ concurrency:
 env:
   UPSTREAM_REPO: https://github.com/duxlabs-dev/dux-shell.git
   GO_MIN_VERSION: "1.27.1"
+  DUX_ICONS_OVERRIDE: github.com/Ravi-Kishor/dux-icons@cb5deff8616e5c8f6b8c68375d5c7aa83a400fa3
 
 jobs:
   check:
@@ -71,6 +72,7 @@ jobs:
     env:
       UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
       UPSTREAM_SHORT: ${{ needs.check.outputs.short }}
+      DUX_ICONS_OVERRIDE: ${{ env.DUX_ICONS_OVERRIDE }}
 
     steps:
       - name: Update base system and install build tools
@@ -180,6 +182,13 @@ jobs:
             export GOFLAGS='-trimpath'
             export GOMAXPROCS="$(nproc)"
 
+            # Use patched dux-icons (Mozilla context-fill/stroke normalization + JamesDSP alias)
+            if [[ -n "${DUX_ICONS_OVERRIDE:-}" ]]; then
+              msg2 "Applying dux-icons override: ${DUX_ICONS_OVERRIDE}"
+              go mod edit -replace "github.com/duxlabs-dev/dux-icons=${DUX_ICONS_OVERRIDE}"
+              go mod tidy
+            fi
+
             # Upstream core Makefile embeds the QML shell via this target.
             make sync-shell
             [[ -d internal/shellembed/dist ]] || {
@@ -217,6 +226,7 @@ jobs:
               echo "goamd64=${GOAMD64}"
               echo "cgo_enabled=${CGO_ENABLED}"
               echo "pgo_status=${pgo_status}"
+              echo "dux_icons_override=${DUX_ICONS_OVERRIDE:-none}"
               echo "build_tags=distro_binary withshell"
             } > "$info"
           }
@@ -314,6 +324,7 @@ jobs:
             export GOCACHE="/home/builder/.cache/go-build"
             export GOAMD64=v3
             export GOTOOLCHAIN=local
+            export DUX_ICONS_OVERRIDE="'"$DUX_ICONS_OVERRIDE"'"
             makepkg --nodeps --noextract --clean --noconfirm
           '
 
@@ -371,10 +382,15 @@ jobs:
           file "$DMS"
           ls -lh "$DMS"
           go version -m "$DMS" | grep -E \
-            'path|build|CGO_ENABLED|GOARCH|GOAMD64|GOOS|tags|trimpath|vcs.revision|vcs.time' || true
+            'path|build|CGO_ENABLED|GOARCH|GOAMD64|GOOS|tags|trimpath|vcs.revision|vcs.time|dux-icons' || true
 
           go version -m "$DMS" | grep -q 'GOAMD64=v3' || {
             echo "ERROR: Binary is not GOAMD64=v3."
+            exit 1
+          }
+
+          go version -m "$DMS" | grep -q 'Ravi-Kishor/dux-icons' || {
+            echo "ERROR: Binary did not link patched Ravi-Kishor/dux-icons."
             exit 1
           }
 
