@@ -72,7 +72,6 @@ jobs:
     env:
       UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
       UPSTREAM_SHORT: ${{ needs.check.outputs.short }}
-      DUX_ICONS_OVERRIDE: ${{ env.DUX_ICONS_OVERRIDE }}
 
     steps:
       - name: Update base system and install build tools
