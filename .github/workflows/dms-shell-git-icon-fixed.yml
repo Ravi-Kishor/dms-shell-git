@@ -20,7 +20,7 @@ concurrency:
 env:
   UPSTREAM_REPO: https://github.com/duxlabs-dev/dux-shell.git
   GO_MIN_VERSION: "1.27.1"
-  DUX_ICONS_OVERRIDE: github.com/Ravi-Kishor/dux-icons@cb5deff8616e5c8f6b8c68375d5c7aa83a400fa3
+  DUX_ICONS_OVERRIDE: github.com/Ravi-Kishor/dux-icons@8b345062878403005109dc9b964045c495bfc8b7
 
 jobs:
   check:
@@ -181,7 +181,7 @@ jobs:
             export GOFLAGS='-trimpath'
             export GOMAXPROCS="$(nproc)"
 
-            # Use patched dux-icons (Mozilla context-fill/stroke normalization + JamesDSP alias)
+            # Use patched dux-icons (paint-scoped Mozilla context-fill/stroke normalization)
             if [[ -n "${DUX_ICONS_OVERRIDE:-}" ]]; then
               msg2 "Applying dux-icons override: ${DUX_ICONS_OVERRIDE}"
               go mod edit -replace "github.com/duxlabs-dev/dux-icons=${DUX_ICONS_OVERRIDE}"
