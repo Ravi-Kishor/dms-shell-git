@@ -7,8 +7,8 @@ on:
         description: "Rebuild even if a release for the current upstream commit exists"
         type: boolean
         default: false
-  #schedule:
-    #- cron: "0 */6 * * *"
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions:
   contents: write
