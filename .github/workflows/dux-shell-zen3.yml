@@ -7,8 +7,8 @@ on:
         description: "Rebuild even if a release for the current upstream commit exists"
         type: boolean
         default: false
-  #schedule:
-    #- cron: "0 */6 * * *"
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions:
   contents: write
@@ -154,7 +154,7 @@ jobs:
           provides=('dms-shell' 'dms-git' 'dms-shell-git')
           conflicts=('dms-shell' 'dms-git' 'dms-shell-git')
 
-          # Pure Go binary (CGO_ENABLED=0): -ldflags="-s -w" strips symbols/DWARF;
+          # Pure static Go binary (CGO_ENABLED=0): -ldflags="-s -w" strips symbols/DWARF;
           # !strip protects Go buildinfo, and !lto avoids C/C++ LTO flags.
           options=('!debug' '!lto' '!strip')
 
@@ -201,8 +201,8 @@ jobs:
             go build \
               -tags 'distro_binary withshell' \
               -pgo=auto \
+              -buildvcs=false \
               -ldflags "$go_ldflags" \
-              -buildmode=pie \
               -mod=readonly \
               -modcacherw \
               -o dms \
@@ -216,6 +216,7 @@ jobs:
               echo "go_version=$(go version)"
               echo "goamd64=${GOAMD64}"
               echo "cgo_enabled=${CGO_ENABLED}"
+              echo "buildmode=static"
               echo "pgo_status=${pgo_status}"
               echo "build_tags=distro_binary withshell"
             } > "$info"
@@ -238,17 +239,21 @@ jobs:
                 "$pkgdir/usr/lib/systemd/user/dms.service"
 
               # Drop-in runtime tuning for Zen 3 / 5600GT (Vega 7 / 144 Hz):
-              # - Balanced Go GC (avoids GC CPU thrashing while keeping heap compact)
-              # - 4-thread Go scheduler cap to reduce P/mcache overhead
-              # - glibc arena & trim tuning inherited by dux-qt-base / Qt6 / Mesa
-              # - Threaded Qt Quick scene graph for 144 Hz radeonsi rendering
+              # - Tight Go GC + 96MiB soft cap for minimal RAM footprint
+              # - 4-thread Go scheduler cap to reduce P/mcache L3 thrashing
+              # - Aggressive glibc arena & trim tuning inherited by Qt6 / Mesa
+              # - Threaded Qt Quick scene graph + Mesa glthread for 144 Hz Vega 7
+              # - Higher scheduling priority & OOM protection for desktop shell
               # - Suppress noisy Qt debug/QPA journal logging
               install -d "$pkgdir/usr/lib/systemd/user/dms.service.d"
               printf '%s\n' \
                 '[Service]' \
-                'Environment="GOGC=75" "GOMEMLIMIT=128MiB" "GOMAXPROCS=4"' \
+                'Nice=-5' \
+                'OOMScoreAdjust=-200' \
+                'Environment="GOGC=75" "GOMEMLIMIT=96MiB" "GOMAXPROCS=4"' \
                 'Environment="GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=65536:glibc.malloc.mmap_threshold=65536"' \
                 'Environment="QSG_RENDER_LOOP=threaded"' \
+                'Environment="mesa_glthread=true"' \
                 'Environment="QT_LOGGING_RULES=*.debug=false;qt.qpa.*=false"' \
                 > "$pkgdir/usr/lib/systemd/user/dms.service.d/10-zen3-tuning.conf"
               chmod 0644 "$pkgdir/usr/lib/systemd/user/dms.service.d/10-zen3-tuning.conf"
@@ -371,7 +376,7 @@ jobs:
           file "$DMS"
           ls -lh "$DMS"
           go version -m "$DMS" | grep -E \
-            'path|build|CGO_ENABLED|GOARCH|GOAMD64|GOOS|tags|trimpath|vcs.revision|vcs.time' || true
+            'path|build|CGO_ENABLED|GOARCH|GOAMD64|GOOS|tags|trimpath' || true
 
           go version -m "$DMS" | grep -q 'GOAMD64=v3' || {
             echo "ERROR: Binary is not GOAMD64=v3."
@@ -379,8 +384,8 @@ jobs:
           }
 
           readelf -h "$DMS" | grep -E 'Type:|Machine:|OS/ABI:'
-          readelf -h "$DMS" | grep -Eq 'Type:[[:space:]]+DYN' || {
-            echo "ERROR: Expected a PIE (ELF DYN) executable."
+          readelf -h "$DMS" | grep -Eq 'Type:[[:space:]]+EXEC' || {
+            echo "ERROR: Expected a static (ELF EXEC) executable."
             exit 1
           }
 
@@ -422,12 +427,11 @@ jobs:
             ### Build configuration
             - Architecture: `x86_64`
             - CPU target: `GOAMD64=v3` (x86-64-v3, Zen 3 / Cezanne class, e.g. Ryzen 5 5600GT)
-            - Runtime dependency: `dux-qt-base` (`libdux-qt-base.so`)
+            - Runtime dependency: `dux-qt-base`
             - Minimum Go toolchain: `1.27.1`
-            - CGO: disabled, matching upstream's core build
-            - PIE: enabled (`-pgo=auto`)
+            - Binary: static (`CGO_ENABLED=0`, no PIE, `-buildvcs=false`, `-s -w`, `-trimpath`, `-pgo=auto`)
             - UI: embedded from upstream `quickshell/` using `make sync-shell`
-            - Runtime drop-in (`10-zen3-tuning.conf`): `GOGC=75`, `GOMEMLIMIT=128MiB`, `GOMAXPROCS=4`, `GLIBC_TUNABLES` (2 arenas / 64 KB trim & mmap), `QSG_RENDER_LOOP=threaded`, quiet Qt debug logging
+            - Runtime drop-in (`10-zen3-tuning.conf`): `Nice=-5`, `OOMScoreAdjust=-200`, `GOGC=75`, `GOMEMLIMIT=96MiB`, `GOMAXPROCS=4`, `GLIBC_TUNABLES` (2 arenas / 64 KB trim & mmap), `QSG_RENDER_LOOP=threaded`, `mesa_glthread=true`, quiet Qt debug logging
             - Source repository: `https://github.com/duxlabs-dev/dux-shell`
             - Arch package name: `dux-shell`
             - Package format: `.pkg.tar.zst` (`zstd --ultra -20`)
