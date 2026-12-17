@@ -59,7 +59,7 @@ jobs:
             echo "short=$SHORT"
             echo "skip=$SKIP"
           } >> "$GITHUB_OUTPUT"
-          echo "Upstream: $COMMIT | Tag: $TAG \vert{} Skip:$SKIP"
+          echo "Upstream: $COMMIT | Tag: $TAG | Skip: $SKIP"
 
   build:
     name: Build Arch package (Zen 3 / 5600GT)
@@ -90,10 +90,10 @@ jobs:
           # Strip Arch's "-X:nodwarf5" experiment suffix before comparing
           GO_VERSION="$(go env GOVERSION | sed -E 's/^go([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')"
           if (( $(vercmp "$GO_VERSION" "$GO_MIN_VERSION") < 0 )); then
-            echo "ERROR: Dux Shell 2.x requires Go ${GO_MIN_VERSION} or newer; found${GO_VERSION}."
+            echo "ERROR: Dux Shell 2.x requires Go ${GO_MIN_VERSION} or newer; found ${GO_VERSION}."
             exit 1
           fi
-          echo "Verified Go version: ${GO_VERSION} (>=${GO_MIN_VERSION})"
+          echo "Verified Go version: ${GO_VERSION} (>= ${GO_MIN_VERSION})"
 
           useradd -m builder
           install -d -o builder -g builder \
@@ -250,4 +250,201 @@ jobs:
                 '[Service]' \
                 'Nice=-5' \
                 'OOMScoreAdjust=-200' \
-                'Environment="GOGC=75" "GOMEMLIMIT=96Mi
+                'Environment="GOGC=75" "GOMEMLIMIT=96MiB" "GOMAXPROCS=4"' \
+                'Environment="GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=65536:glibc.malloc.mmap_threshold=65536"' \
+                'Environment="QSG_RENDER_LOOP=threaded"' \
+                'Environment="mesa_glthread=true"' \
+                'Environment="QT_LOGGING_RULES=*.debug=false;qt.qpa.*=false"' \
+                > "$pkgdir/usr/lib/systemd/user/dms.service.d/10-zen3-tuning.conf"
+              chmod 0644 "$pkgdir/usr/lib/systemd/user/dms.service.d/10-zen3-tuning.conf"
+            else
+              error "Required upstream service missing: assets/systemd/dms.service"
+            fi
+
+            install -d "$pkgdir/usr/share/applications"
+            for desktop in \
+              dms-open.desktop \
+              dev.duxlabs.shell.desktop \
+              dev.duxlabs.shell.notepad.desktop
+            do
+              if [[ -s "$root/assets/$desktop" ]]; then
+                install -Dm0644 "$root/assets/$desktop" \
+                  "$pkgdir/usr/share/applications/$desktop"
+              elif [[ "$desktop" == "dms-open.desktop" ]]; then
+                error "Required desktop entry missing: assets/$desktop"
+              else
+                echo "INFO: optional desktop entry absent: assets/$desktop"
+              fi
+            done
+
+            if [[ -s "$root/assets/dev.duxlabs.shell.svg" ]]; then
+              install -Dm0644 "$root/assets/dev.duxlabs.shell.svg" \
+                "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.duxlabs.shell.svg"
+            else
+              error "Required upstream icon missing: assets/dev.duxlabs.shell.svg"
+            fi
+
+            install -d "$pkgdir/usr/share/bash-completion/completions" \
+              "$pkgdir/usr/share/zsh/site-functions" \
+              "$pkgdir/usr/share/fish/vendor_completions.d"
+
+            "$root/core/dms" completion bash \
+              > "$pkgdir/usr/share/bash-completion/completions/dms"
+            "$root/core/dms" completion zsh \
+              > "$pkgdir/usr/share/zsh/site-functions/_dms"
+            "$root/core/dms" completion fish \
+              > "$pkgdir/usr/share/fish/vendor_completions.d/dms.fish"
+
+            for comp in \
+              "$pkgdir/usr/share/bash-completion/completions/dms" \
+              "$pkgdir/usr/share/zsh/site-functions/_dms" \
+              "$pkgdir/usr/share/fish/vendor_completions.d/dms.fish"
+            do
+              [[ -s "$comp" ]] || error "Completion generation produced an empty file: $comp"
+            done
+          }
+          PKGBUILD
+
+          chown -R builder:builder /home/builder
+
+      - name: Build Arch package
+        shell: bash
+        run: |
+          set -euo pipefail
+          su - builder -c '
+            set -euo pipefail
+            cd /home/builder/dms-build
+            export GOPATH="/home/builder/go"
+            export GOMODCACHE="/home/builder/go/pkg/mod"
+            export GOCACHE="/home/builder/.cache/go-build"
+            export GOAMD64=v3
+            export GOTOOLCHAIN=local
+            makepkg --nodeps --noextract --clean --noconfirm
+          '
+
+      - name: Verify package and prepare release
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR=/home/builder/dms-build
+
+          PKG_PATH="$(find "$BUILD_DIR" -maxdepth 1 -type f \
+            -name 'dux-shell-*.pkg.tar.zst' \
+            ! -name 'dux-shell-debug-*' -print -quit)"
+
+          if [[ -z "$PKG_PATH" ]]; then
+            echo "ERROR: Main package not found."
+            ls -lah "$BUILD_DIR"
+            exit 1
+          fi
+
+          echo "Package: $PKG_PATH"
+          pacman -Qip "$PKG_PATH"
+          bsdtar -tf "$PKG_PATH" > /tmp/package-contents.txt
+
+          for required in \
+            'usr/bin/dms' \
+            'usr/share/doc/dux-shell/build-info.txt' \
+            'usr/lib/systemd/user/dms.service' \
+            'usr/lib/systemd/user/dms.service.d/10-zen3-tuning.conf' \
+            'usr/share/icons/hicolor/scalable/apps/dev.duxlabs.shell.svg'
+          do
+            grep -qx "$required" /tmp/package-contents.txt || {
+              echo "ERROR: Required package path missing: $required"
+              exit 1
+            }
+          done
+
+          if grep -q '^usr/share/quickshell/' /tmp/package-contents.txt; then
+            echo "ERROR: Unexpected separate Quickshell UI payload; DMS 2.x embeds the shell."
+            exit 1
+          fi
+
+          VERIFY_DIR=/home/builder/package-check
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          bsdtar -xf "$PKG_PATH" -C "$VERIFY_DIR"
+          DMS="$VERIFY_DIR/usr/bin/dms"
+
+          echo "Build info:"
+          cat "$VERIFY_DIR/usr/share/doc/dux-shell/build-info.txt"
+
+          echo "Systemd drop-in tuning:"
+          cat "$VERIFY_DIR/usr/lib/systemd/user/dms.service.d/10-zen3-tuning.conf"
+
+          file "$DMS"
+          ls -lh "$DMS"
+          go version -m "$DMS" | grep -E \
+            'path|build|CGO_ENABLED|GOARCH|GOAMD64|GOOS|tags|trimpath' || true
+
+          go version -m "$DMS" | grep -q 'GOAMD64=v3' || {
+            echo "ERROR: Binary is not GOAMD64=v3."
+            exit 1
+          }
+
+          readelf -h "$DMS" | grep -E 'Type:|Machine:|OS/ABI:'
+          readelf -h "$DMS" | grep -Eq 'Type:[[:space:]]+EXEC' || {
+            echo "ERROR: Expected a static (ELF EXEC) executable."
+            exit 1
+          }
+
+          COMMIT="$(sed -n 's/^commit=//p' \
+            "$VERIFY_DIR/usr/share/doc/dux-shell/build-info.txt")"
+
+          [[ "$COMMIT" == "$UPSTREAM_COMMIT" ]] || {
+            echo "ERROR: built commit $COMMIT does not match expected $UPSTREAM_COMMIT"
+            exit 1
+          }
+
+          sha256sum "$DMS"
+          sha256sum "$PKG_PATH" > "${PKG_PATH}.sha256"
+
+          RELEASE_DIR=/home/builder/release
+          rm -rf "$RELEASE_DIR"
+          mkdir -p "$RELEASE_DIR"
+          cp "$PKG_PATH" "${PKG_PATH}.sha256" "$RELEASE_DIR/"
+
+          VERSION="$(basename "$PKG_PATH" | sed -E \
+            's/^dux-shell-(.*)-x86_64\.pkg\.tar\.zst$/\1/')"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          ls -lh "$RELEASE_DIR"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: dms-${{ needs.check.outputs.short }}
+          name: dux-shell ${{ steps.verify.outputs.version }} (Zen 3)
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          make_latest: true
+          body: |
+            ## Dux Shell - Arch Linux Package
+
+            Built from upstream commit `${{ needs.check.outputs.commit }}`.
+
+            ### Build configuration
+            - Architecture: `x86_64`
+            - CPU target: `GOAMD64=v3` (x86-64-v3, Zen 3 / Cezanne class, e.g. Ryzen 5 5600GT)
+            - Runtime dependency: `dux-qt-base`
+            - Minimum Go toolchain: `1.27.1`
+            - Binary: static (`CGO_ENABLED=0`, no PIE, `-buildvcs=false`, `-s -w`, `-trimpath`, `-pgo=auto`)
+            - UI: embedded from upstream `quickshell/` using `make sync-shell`
+            - Runtime drop-in (`10-zen3-tuning.conf`): `Nice=-5`, `OOMScoreAdjust=-200`, `GOGC=75`, `GOMEMLIMIT=96MiB`, `GOMAXPROCS=4`, `GLIBC_TUNABLES` (2 arenas / 64 KB trim & mmap), `QSG_RENDER_LOOP=threaded`, `mesa_glthread=true`, quiet Qt debug logging
+            - Source repository: `https://github.com/duxlabs-dev/dux-shell`
+            - Arch package name: `dux-shell`
+            - Package format: `.pkg.tar.zst` (`zstd --ultra -20`)
+
+            ### Installation
+            ```bash
+            sudo pacman -U dux-shell-*.pkg.tar.zst
+            ```
+
+            ### Compatibility
+            Requires an x86-64-v3-capable CPU (AVX2, BMI2, FMA) and `dux-qt-base` installed.
+          files: |
+            /home/builder/release/*.pkg.tar.zst
+            /home/builder/release/*.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
