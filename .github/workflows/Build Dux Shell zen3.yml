@@ -1,0 +1,253 @@
+name: Build Dux Shell - Zen 3
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if a release for the current upstream commit exists"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dux-shell-zen3-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/duxlabs-dev/dux-shell.git
+  GO_MIN_VERSION: "1.27.1"
+
+jobs:
+  check:
+    name: Resolve upstream and skip if already released
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      short: ${{ steps.resolve.outputs.short }}
+      skip: ${{ steps.resolve.outputs.skip }}
+    steps:
+      - name: Resolve upstream HEAD and check for existing release
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          COMMIT="$(git ls-remote "$UPSTREAM_REPO" HEAD | awk '{print $1}')"
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "ERROR: could not resolve upstream HEAD"
+            exit 1
+          }
+
+          SHORT="${COMMIT:0:8}"
+          TAG="dms-${SHORT}"
+          SKIP=false
+
+          if [[ "$FORCE" != "true" ]] && \
+             gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            SKIP=true
+          fi
+
+          {
+            echo "commit=$COMMIT"
+            echo "short=$SHORT"
+            echo "skip=$SKIP"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream: $COMMIT | Tag: $TAG \vert{} Skip:$SKIP"
+
+  build:
+    name: Build Arch package (Zen 3 / 5600GT)
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    env:
+      UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
+      UPSTREAM_SHORT: ${{ needs.check.outputs.short }}
+
+    steps:
+      - name: Update base system and install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -Sy --noconfirm --noprogressbar archlinux-keyring
+          pacman -Syu --noconfirm --noprogressbar
+          pacman -S --needed --noconfirm --noprogressbar \
+            base-devel git go
+
+          echo "Installed toolchain:"
+          go version
+          git --version
+          make --version | head -n 1
+
+          # Strip Arch's "-X:nodwarf5" experiment suffix before comparing
+          GO_VERSION="$(go env GOVERSION | sed -E 's/^go([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')"
+          if (( $(vercmp "$GO_VERSION" "$GO_MIN_VERSION") < 0 )); then
+            echo "ERROR: Dux Shell 2.x requires Go ${GO_MIN_VERSION} or newer; found${GO_VERSION}."
+            exit 1
+          fi
+          echo "Verified Go version: ${GO_VERSION} (>=${GO_MIN_VERSION})"
+
+          useradd -m builder
+          install -d -o builder -g builder \
+            /home/builder/dms-build \
+            /home/builder/go/pkg/mod \
+            /home/builder/.cache/go-build
+
+      - name: Cache Go module and build caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/builder/go/pkg/mod
+            /home/builder/.cache/go-build
+          key: dms-go-zen3-${{ needs.check.outputs.short }}
+          restore-keys: |
+            dms-go-zen3-
+
+      - name: Pre-clone upstream and generate PKGBUILD for Dux Shell 2.x
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone --filter=blob:none --no-checkout "$UPSTREAM_REPO" /home/builder/dms-build/src/dux-shell
+          git -C /home/builder/dms-build/src/dux-shell checkout --detach "$UPSTREAM_COMMIT"
+          git -C /home/builder/dms-build/src/dux-shell submodule update --init --recursive --depth 1
+
+          cat > /home/builder/.makepkg.conf <<'EOF'
+          PACKAGER="Ravi Kishor <github@ravi>"
+          MAKEFLAGS="-j$(nproc)"
+          COMPRESSZST=(zstd -c -T0 --ultra -20 -)
+          PKGEXT='.pkg.tar.zst'
+          EOF
+
+          cat > /home/builder/dms-build/PKGBUILD <<'PKGBUILD'
+          pkgname=dux-shell
+          pkgver=0
+          pkgrel=1
+          pkgdesc='Dux Shell - Desktop shell for Wayland compositors built with dux-qt-base and Go (Zen 3 / 5600GT)'
+          arch=('x86_64')
+          url='https://github.com/duxlabs-dev/dux-shell'
+          license=('MIT')
+
+          depends=('dux-qt-base')
+          optdepends=(
+            'dux-gop: system telemetry for resource widgets'
+            'dux-calendar: calendar integration'
+            'dux-search: filesystem search integration'
+            'cava: audio visualizer'
+            'i2c-tools: external monitor brightness control'
+            'matugen: dynamic wallpaper-based theming'
+            'qt6-multimedia: sound effects'
+            'power-profiles-daemon: power profile control'
+            'qt6ct: Qt6 application theming'
+            'accountsservice: user account details'
+            'cups-pk-helper: printer management'
+          )
+          makedepends=('git' 'go' 'make')
+          provides=('dms-shell' 'dms-git' 'dms-shell-git')
+          conflicts=('dms-shell' 'dms-git' 'dms-shell-git')
+
+          # Pure static Go binary (CGO_ENABLED=0): -ldflags="-s -w" strips symbols/DWARF;
+          # !strip protects Go buildinfo, and !lto avoids C/C++ LTO flags.
+          options=('!debug' '!lto' '!strip')
+
+          _repo_name="dux-shell"
+
+          pkgver() {
+            cd "$srcdir/$_repo_name"
+            local desc
+            if desc="$(git describe --long --tags --match='v*' 2>/dev/null)"; then
+              printf '%s' "$desc" | sed 's/^v//;s/-\([0-9]*\)-g/.r\1.g/;s/-/./g'
+            else
+              printf '0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+            fi
+          }
+
+          build() {
+            local root="$srcdir/$_repo_name"
+            cd "$root/core"
+
+            export GOAMD64=v3
+            export CGO_ENABLED=0
+            export GOTOOLCHAIN=local
+            export GOFLAGS='-trimpath'
+            export GOMAXPROCS="$(nproc)"
+
+            # Upstream core Makefile embeds the QML shell via this target.
+            make sync-shell
+            [[ -d internal/shellembed/dist ]] || {
+              error "Embedded shell directory missing after make sync-shell"
+            }
+
+            local pgo_status="inactive (no cmd/dms/default.pgo)"
+            if [[ -s cmd/dms/default.pgo ]]; then
+              pgo_status="active (cmd/dms/default.pgo)"
+            fi
+            msg2 "PGO status: ${pgo_status}"
+
+            local version build_time commit go_ldflags
+            version="$(git -C "$root" describe --tags --always 2>/dev/null || echo dev)"
+            build_time="$(git -C "$root" show -s --format='%cI' HEAD)"
+            commit="$(git -C "$root" rev-parse --short=8 HEAD)"
+            go_ldflags="-s -w -X main.Version=${version} -X main.buildTime=${build_time} -X main.commit=${commit}"
+
+            go build \
+              -tags 'distro_binary withshell' \
+              -pgo=auto \
+              -buildvcs=false \
+              -ldflags "$go_ldflags" \
+              -mod=readonly \
+              -modcacherw \
+              -o dms \
+              ./cmd/dms
+
+            local info="$srcdir/build-info.txt"
+            {
+              echo "repository=${url}"
+              echo "commit=$(git -C "$root" rev-parse HEAD)"
+              echo "commit_date=${build_time}"
+              echo "go_version=$(go version)"
+              echo "goamd64=${GOAMD64}"
+              echo "cgo_enabled=${CGO_ENABLED}"
+              echo "buildmode=static"
+              echo "pgo_status=${pgo_status}"
+              echo "build_tags=distro_binary withshell"
+            } > "$info"
+          }
+
+          package() {
+            local root="$srcdir/$_repo_name"
+            local desktop
+
+            install -Dm0755 "$root/core/dms" "$pkgdir/usr/bin/dms"
+            install -Dm0644 "$srcdir/build-info.txt" \
+              "$pkgdir/usr/share/doc/$pkgname/build-info.txt"
+            install -Dm0644 "$root/README.md" \
+              "$pkgdir/usr/share/doc/$pkgname/README.md"
+            install -Dm0644 "$root/LICENSE" \
+              "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+            if [[ -f "$root/assets/systemd/dms.service" ]]; then
+              install -Dm0644 "$root/assets/systemd/dms.service" \
+                "$pkgdir/usr/lib/systemd/user/dms.service"
+
+              # Drop-in runtime tuning for Zen 3 / 5600GT (Vega 7 / 144 Hz):
+              # - Tight Go GC + 96MiB soft cap for minimal RAM footprint
+              # - 4-thread Go scheduler cap to reduce P/mcache L3 thrashing
+              # - Aggressive glibc arena & trim tuning inherited by Qt6 / Mesa
+              # - Threaded Qt Quick scene graph + Mesa glthread for 144 Hz Vega 7
+              # - Higher scheduling priority & OOM protection for desktop shell
+              # - Suppress noisy Qt debug/QPA journal logging
+              install -d "$pkgdir/usr/lib/systemd/user/dms.service.d"
+              printf '%s\n' \
+                '[Service]' \
+                'Nice=-5' \
+                'OOMScoreAdjust=-200' \
+                'Environment="GOGC=75" "GOMEMLIMIT=96Mi
